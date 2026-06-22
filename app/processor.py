@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import shutil
 from pathlib import Path
 
 from app.config import AppConfig
@@ -51,11 +50,6 @@ class MediaProcessor:
         if not path.exists() or path.stat().st_size == 0:
             raise MediaProcessingError("ffmpeg не создал выходной файл.")
 
-    async def copy_with_name(self, source: Path, output: Path) -> Path:
-        await asyncio.to_thread(shutil.copy2, source, output)
-        self._ensure_output(output)
-        return output
-
     async def write_metadata(
         self,
         source: Path,
@@ -76,7 +70,14 @@ class MediaProcessor:
         self._ensure_output(output)
         return output
 
-    async def trim(self, source: Path, output: Path, start: float, end: float) -> Path:
+    async def trim(
+        self,
+        source: Path,
+        output: Path,
+        start: float,
+        end: float,
+        allow_audio_fallback: bool = True,
+    ) -> Path:
         duration = max(end - start, 0.001)
         args = [
             "ffmpeg",
@@ -101,6 +102,8 @@ class MediaProcessor:
             self._ensure_output(output)
             return output
         except MediaProcessingError:
+            if not allow_audio_fallback:
+                raise
             fallback = output.with_suffix(".mp3")
             args = [
                 "ffmpeg",
@@ -125,7 +128,16 @@ class MediaProcessor:
             self._ensure_output(fallback)
             return fallback
 
-    async def convert_to_mp3(self, source: Path, output: Path) -> Path:
+    async def convert_audio(self, source: Path, output: Path, target_format: str) -> Path:
+        target_format = target_format.lower()
+        codec_args = {
+            "mp3": ["-c:a", "libmp3lame", "-b:a", self.config.audio_bitrate],
+            "m4a": ["-c:a", "aac", "-b:a", self.config.audio_bitrate],
+            "wav": ["-c:a", "pcm_s16le"],
+        }.get(target_format)
+        if not codec_args:
+            raise MediaProcessingError(f"Неподдерживаемый формат: {target_format}")
+
         args = [
             "ffmpeg",
             "-hide_banner",
@@ -137,18 +149,18 @@ class MediaProcessor:
             "-vn",
             "-map_metadata",
             "0",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            self.config.audio_bitrate,
+            *codec_args,
             str(output),
         ]
         await self._run(args)
         self._ensure_output(output)
         return output
 
-    async def extract_audio_mp3(self, source: Path, output: Path) -> Path:
-        return await self.convert_to_mp3(source, output)
+    async def convert_to_mp3(self, source: Path, output: Path) -> Path:
+        return await self.convert_audio(source, output, "mp3")
+
+    async def extract_audio(self, source: Path, output: Path, target_format: str) -> Path:
+        return await self.convert_audio(source, output, target_format)
 
     async def probe(self, source: Path) -> dict:
         stdout, _ = await self._run(

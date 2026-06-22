@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 
 class EditState(StatesGroup):
-    waiting_rename = State()
     waiting_title = State()
     waiting_artist = State()
     waiting_album = State()
@@ -51,8 +50,8 @@ def _welcome_text(config: AppConfig) -> str:
     return (
         "Готов работать с аудио и видео.\n\n"
         "Пришли аудио, voice, видео или медиа-файл документом. "
-        "Я смогу переименовать файл, изменить title/artist/album, обрезать аудио "
-        "и извлечь MP3 из видео.\n\n"
+        "Я смогу изменить название, исполнителя и альбом, обрезать файл, "
+        "конвертировать аудио и извлечь аудиодорожку из видео.\n\n"
         f"Лимиты сейчас: вход до <b>{config.max_input_size_mb} MB</b>, "
         f"выход до <b>{config.max_output_size_mb} MB</b>, "
         f"параллельных обработок: <b>{config.max_concurrent_jobs}</b>."
@@ -99,15 +98,174 @@ async def _require_session(
     return session
 
 
-def _new_named_path(session: MediaSession, raw_name: str) -> Path:
-    requested = sanitize_filename(raw_name, fallback=session.file_name)
-    if not Path(requested).suffix:
-        requested = with_extension(requested, session.path.suffix or ".bin")
-    return session.work_dir / requested
-
-
 def _looks_like_audio_player_file(path: Path) -> bool:
     return path.suffix.lower() in {".mp3", ".m4a"}
+
+
+def _tag_value(tags: dict, key: str) -> str | None:
+    for tag_key, value in tags.items():
+        if str(tag_key).lower() == key and value:
+            return str(value)
+    return None
+
+
+def _metadata_from_probe(probe: dict) -> tuple[str | None, str | None, str | None]:
+    tags = probe.get("format", {}).get("tags") or {}
+    return _tag_value(tags, "title"), _tag_value(tags, "artist"), _tag_value(tags, "album")
+
+
+def _set_probe_metadata(session: MediaSession, probe: dict) -> None:
+    title, artist, album = _metadata_from_probe(probe)
+    if title:
+        session.title = title
+    if artist:
+        session.artist = artist
+    if album:
+        session.album = album
+
+
+def _display_value(value: str | None) -> str:
+    return html_escape(value) if value else "не задано"
+
+
+def _codec_label(codec: str | None) -> str:
+    if not codec:
+        return "unknown"
+    labels = {
+        "aac": "AAC",
+        "mp3": "MP3",
+        "opus": "Opus",
+        "vorbis": "Vorbis",
+        "flac": "FLAC",
+        "alac": "ALAC",
+        "pcm_s16le": "WAV PCM",
+        "h264": "H.264",
+        "hevc": "HEVC",
+        "vp9": "VP9",
+        "av1": "AV1",
+    }
+    return labels.get(codec.lower(), codec.upper())
+
+
+def _main_audio_stream(probe: dict) -> dict | None:
+    for stream in probe.get("streams", []):
+        if stream.get("codec_type") == "audio":
+            return stream
+    return None
+
+
+def _main_video_stream(probe: dict) -> dict | None:
+    for stream in probe.get("streams", []):
+        if stream.get("codec_type") == "video":
+            return stream
+    return None
+
+
+def _duration_from_probe(probe: dict) -> float | None:
+    value = probe.get("format", {}).get("duration")
+    if value:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _format_label(session: MediaSession, probe: dict) -> str:
+    ext = session.path.suffix.lstrip(".").upper() or "файл"
+    audio = _main_audio_stream(probe)
+    video = _main_video_stream(probe)
+    if video:
+        video_label = _codec_label(video.get("codec_name"))
+        audio_label = _codec_label(audio.get("codec_name")) if audio else "без аудио"
+        width = video.get("width")
+        height = video.get("height")
+        size = f" {width}x{height}" if width and height else ""
+        return f"{ext} / {video_label}{size}, аудио {audio_label}"
+    if audio:
+        return f"{ext} / {_codec_label(audio.get('codec_name'))}"
+    return ext
+
+
+def _technical_stream_lines(probe: dict) -> list[str]:
+    lines: list[str] = []
+    for stream in probe.get("streams", []):
+        codec_type = stream.get("codec_type")
+        codec = _codec_label(stream.get("codec_name"))
+        if codec_type == "audio":
+            rate = stream.get("sample_rate")
+            channels = stream.get("channels")
+            detail = f"Аудио: {codec}"
+            if rate:
+                detail += f", {rate} Hz"
+            if channels:
+                detail += f", {channels} ch"
+            lines.append(html_escape(detail))
+        elif codec_type == "video":
+            width = stream.get("width")
+            height = stream.get("height")
+            detail = f"Видео: {codec}"
+            if width and height:
+                detail += f", {width}x{height}"
+            lines.append(html_escape(detail))
+    return lines
+
+
+def _session_card(session: MediaSession, probe: dict, technical: bool = False) -> str:
+    duration = _duration_from_probe(probe)
+    title = "Техническая информация" if technical else "Текущий файл"
+    lines = [
+        f"<b>{title}</b>",
+        f"Файл: <b>{html_escape(session.file_name)}</b>",
+        f"Размер: <b>{format_bytes(session.size)}</b>",
+        f"Длительность: <b>{format_duration(duration)}</b>",
+        f"Формат: <b>{html_escape(_format_label(session, probe))}</b>",
+    ]
+
+    if technical:
+        fmt = probe.get("format", {})
+        if fmt.get("format_long_name"):
+            lines.append(f"Контейнер: <b>{html_escape(fmt['format_long_name'])}</b>")
+        if fmt.get("bit_rate"):
+            try:
+                lines.append(f"Битрейт: <b>{int(fmt['bit_rate']) // 1000} kbps</b>")
+            except (TypeError, ValueError):
+                pass
+        lines.extend(_technical_stream_lines(probe))
+
+    if session.kind == "audio":
+        lines.extend(
+            [
+                "",
+                "<b>Метаданные</b>",
+                f"Название: <b>{_display_value(session.title)}</b>",
+                f"Исполнитель: <b>{_display_value(session.artist)}</b>",
+                f"Альбом: <b>{_display_value(session.album)}</b>",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "Файл отправится только по кнопке <b>Получить файл</b>.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+async def _show_session_card(
+    message: Message,
+    session: MediaSession,
+    processor: MediaProcessor,
+    technical: bool = False,
+) -> None:
+    try:
+        probe = await processor.probe(session.path)
+    except MediaProcessingError as exc:
+        await message.answer(f"Не смог прочитать файл:\n<code>{html_escape(exc)}</code>")
+        return
+    _set_probe_metadata(session, probe)
+    await message.answer(_session_card(session, probe, technical), reply_markup=operations_keyboard(session))
 
 
 async def _send_result(message: Message, session: MediaSession, config: AppConfig) -> None:
@@ -135,8 +293,8 @@ async def _send_result(message: Message, session: MediaSession, config: AppConfi
         await message.answer_document(document=input_file)
 
     await message.answer(
-        f"Готово: <b>{html_escape(session.file_name)}</b> ({format_bytes(size)}).\n"
-        "Можно применить ещё одну операцию к этому файлу.",
+        f"Файл отправлен: <b>{html_escape(session.file_name)}</b> ({format_bytes(size)}).\n"
+        "Можно продолжить менять этот же файл или завершить обработку.",
         reply_markup=operations_keyboard(session),
     )
 
@@ -187,57 +345,8 @@ async def _process_job(
             album=album,
         )
         if updated:
-            await _send_result(message, updated, config)
-
-
-def _format_probe(probe: dict, session: MediaSession) -> str:
-    fmt = probe.get("format", {})
-    streams = probe.get("streams", [])
-    duration = None
-    if fmt.get("duration"):
-        try:
-            duration = float(fmt["duration"])
-        except (TypeError, ValueError):
-            duration = None
-
-    lines = [
-        f"Файл: <b>{html_escape(session.file_name)}</b>",
-        f"Размер: <b>{format_bytes(session.size)}</b>",
-        f"Длительность: <b>{format_duration(duration)}</b>",
-    ]
-    if fmt.get("format_long_name"):
-        lines.append(f"Контейнер: <b>{html_escape(fmt['format_long_name'])}</b>")
-    if fmt.get("bit_rate"):
-        try:
-            lines.append(f"Битрейт: <b>{int(fmt['bit_rate']) // 1000} kbps</b>")
-        except (TypeError, ValueError):
-            pass
-
-    for stream in streams:
-        codec_type = stream.get("codec_type")
-        codec = stream.get("codec_name") or "unknown"
-        if codec_type == "audio":
-            rate = stream.get("sample_rate")
-            channels = stream.get("channels")
-            detail = f"аудио: {codec}"
-            if rate:
-                detail += f", {rate} Hz"
-            if channels:
-                detail += f", {channels} ch"
-            lines.append(html_escape(detail))
-        elif codec_type == "video":
-            width = stream.get("width")
-            height = stream.get("height")
-            detail = f"видео: {codec}"
-            if width and height:
-                detail += f", {width}x{height}"
-            lines.append(html_escape(detail))
-
-    tags = fmt.get("tags") or {}
-    for key in ("title", "artist", "album"):
-        if tags.get(key):
-            lines.append(f"{key}: <b>{html_escape(tags[key])}</b>")
-    return "\n".join(lines)
+            await message.answer("Готово. Текущее состояние файла:")
+            await _show_session_card(message, updated, processor)
 
 
 def create_router(
@@ -315,7 +424,7 @@ def create_router(
             return
         await state.clear()
         cleared = sessions.clear(message.from_user.id if message.from_user else None)
-        await message.answer("Файл очищен." if cleared else "Активного файла нет.")
+        await message.answer("Обработка завершена." if cleared else "Активного файла нет.")
 
     @router.message(F.audio | F.voice | F.video | F.document)
     async def receive_media(message: Message, state: FSMContext, bot: Bot) -> None:
@@ -371,11 +480,8 @@ def create_router(
             title=incoming.title,
             artist=incoming.artist,
         )
-        await message.answer(
-            f"Файл принят: <b>{html_escape(session.file_name)}</b> ({format_bytes(session.size)}).\n"
-            "Что делаем?",
-            reply_markup=operations_keyboard(session),
-        )
+        await message.answer(f"Файл принят: <b>{html_escape(session.file_name)}</b>.")
+        await _show_session_card(message, session, processor)
 
     @router.callback_query(F.data.startswith("op:"))
     async def operation(callback: CallbackQuery, state: FSMContext) -> None:
@@ -393,15 +499,10 @@ def create_router(
         op = callback.data.split(":", maxsplit=1)[1]
         await callback.answer()
 
-        if op == "clear":
+        if op == "finish":
             sessions.clear(user_id)
             await state.clear()
-            await callback.message.answer("Файл очищен. Пришли следующий.")
-            return
-
-        if op == "rename":
-            await state.set_state(EditState.waiting_rename)
-            await callback.message.answer("Напиши новое имя файла. Расширение можно не указывать.")
+            await callback.message.answer("Обработка завершена. Пришли следующий файл.")
             return
 
         if op == "title":
@@ -436,22 +537,27 @@ def create_router(
             )
             return
 
-        if op == "mp3":
+        if op == "get":
+            await _send_result(callback.message, session, config)
+            return
+
+        if op.startswith("convert:"):
             if session.kind != "audio":
-                await callback.message.answer("В MP3 конвертирую только аудио. Для видео выбери извлечение аудио.")
+                await callback.message.answer("Конвертацию формата делаю только для аудио.")
                 return
+            target_format = op.split(":", maxsplit=1)[1]
 
             async def job(current: MediaSession) -> Path:
-                output = sessions.output_path(current, "mp3", ".mp3")
-                return await processor.convert_to_mp3(current.path, output)
+                output = sessions.output_path(current, target_format, f".{target_format}")
+                return await processor.convert_audio(current.path, output, target_format)
 
-            output_name = with_extension(sanitize_stem(session.file_name), ".mp3")
+            output_name = with_extension(sanitize_stem(session.file_name), f".{target_format}")
             await _process_job(
                 callback.message,
                 config,
                 sessions,
                 processor,
-                "Конвертирую в MP3",
+                f"Конвертирую в {target_format.upper()}",
                 job,
                 output_name,
                 kind="audio",
@@ -462,22 +568,23 @@ def create_router(
             )
             return
 
-        if op == "extract":
+        if op.startswith("extract:"):
             if session.kind != "video":
                 await callback.message.answer("Аудиодорожку извлекаю только из видео.")
                 return
+            target_format = op.split(":", maxsplit=1)[1]
 
             async def job(current: MediaSession) -> Path:
-                output = sessions.output_path(current, "audio", ".mp3")
-                return await processor.extract_audio_mp3(current.path, output)
+                output = sessions.output_path(current, "audio", f".{target_format}")
+                return await processor.extract_audio(current.path, output, target_format)
 
-            output_name = with_extension(sanitize_stem(session.file_name), ".mp3")
+            output_name = with_extension(sanitize_stem(session.file_name), f".{target_format}")
             await _process_job(
                 callback.message,
                 config,
                 sessions,
                 processor,
-                "Извлекаю аудио в MP3",
+                f"Извлекаю аудио в {target_format.upper()}",
                 job,
                 output_name,
                 kind="audio",
@@ -487,48 +594,8 @@ def create_router(
             return
 
         if op == "info":
-            async with processor.semaphore:
-                try:
-                    probe = await processor.probe(session.path)
-                except MediaProcessingError as exc:
-                    await callback.message.answer(f"Не смог прочитать файл:\n<code>{html_escape(exc)}</code>")
-                    return
-            await callback.message.answer(_format_probe(probe, session), reply_markup=operations_keyboard(session))
+            await _show_session_card(callback.message, session, processor, technical=True)
             return
-
-    @router.message(EditState.waiting_rename)
-    async def rename_file(message: Message, state: FSMContext) -> None:
-        if not await _ensure_message_access(message, access):
-            return
-        if not message.text:
-            await message.answer("Пришли новое имя текстом.")
-            return
-        session = await _require_session(message, sessions)
-        if not session:
-            return
-        await state.clear()
-        output = _new_named_path(session, message.text)
-        output_name = output.name
-        if output.resolve() == session.path.resolve():
-            await message.answer("Имя уже такое.", reply_markup=operations_keyboard(session))
-            return
-
-        async def job(current: MediaSession) -> Path:
-            return await processor.copy_with_name(current.path, output)
-
-        await _process_job(
-            message,
-            config,
-            sessions,
-            processor,
-            "Переименовываю",
-            job,
-            output_name,
-            kind=session.kind,
-            title=session.title,
-            artist=session.artist,
-            album=session.album,
-        )
 
     @router.message(EditState.waiting_title)
     async def set_title(message: Message, state: FSMContext) -> None:
@@ -665,7 +732,13 @@ def create_router(
 
         async def job(current: MediaSession) -> Path:
             output = sessions.output_path(current, "trim")
-            return await processor.trim(current.path, output, start, end)
+            return await processor.trim(
+                current.path,
+                output,
+                start,
+                end,
+                allow_audio_fallback=current.kind == "audio",
+            )
 
         await _process_job(
             message,
