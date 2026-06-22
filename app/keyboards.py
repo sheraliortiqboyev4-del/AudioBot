@@ -17,7 +17,10 @@ def operations_keyboard(session: MediaSession) -> InlineKeyboardMarkup:
                     InlineKeyboardButton(text="Название трека", callback_data="op:title"),
                     InlineKeyboardButton(text="Исполнитель", callback_data="op:artist"),
                 ],
-                [InlineKeyboardButton(text="Альбом", callback_data="op:album")],
+                [
+                    InlineKeyboardButton(text="Альбом", callback_data="op:album"),
+                    InlineKeyboardButton(text="Аватарка", callback_data="op:cover"),
+                ],
             ]
         )
 

@@ -50,6 +50,90 @@ class MediaProcessor:
         if not path.exists() or path.stat().st_size == 0:
             raise MediaProcessingError("ffmpeg не создал выходной файл.")
 
+    @staticmethod
+    def supports_cover(path: Path) -> bool:
+        return path.suffix.lower() in {".mp3", ".m4a", ".mp4"}
+
+    async def extract_cover(self, source: Path, output: Path) -> Path | None:
+        args = [
+            "ffmpeg",
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(source),
+            "-an",
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            "-q:v",
+            "3",
+            str(output),
+        ]
+        try:
+            await self._run(args, timeout=60)
+            self._ensure_output(output)
+        except MediaProcessingError:
+            return None
+        return output
+
+    async def prepare_cover(self, source: Path, output: Path) -> Path:
+        args = [
+            "ffmpeg",
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=800:800:force_original_aspect_ratio=decrease",
+            "-update",
+            "1",
+            "-q:v",
+            "3",
+            str(output),
+        ]
+        await self._run(args, timeout=60)
+        self._ensure_output(output)
+        return output
+
+    async def embed_cover(self, source: Path, cover: Path, output: Path) -> Path:
+        if not self.supports_cover(output):
+            return source
+
+        args = [
+            "ffmpeg",
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(source),
+            "-i",
+            str(cover),
+            "-map",
+            "0:a:0",
+            "-map",
+            "1:v:0",
+            "-map_metadata",
+            "0",
+            "-c:a",
+            "copy",
+            "-c:v",
+            "mjpeg",
+            "-disposition:v:0",
+            "attached_pic",
+        ]
+        if output.suffix.lower() == ".mp3":
+            args.extend(["-id3v2_version", "3"])
+        args.append(str(output))
+        await self._run(args)
+        self._ensure_output(output)
+        return output
+
     async def write_metadata(
         self,
         source: Path,

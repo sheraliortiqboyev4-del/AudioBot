@@ -28,6 +28,7 @@ class MediaSession:
     album: str | None
     created_at: float
     updated_at: float
+    cover_path: Path | None = None
 
     @property
     def size(self) -> int:
@@ -59,6 +60,7 @@ class SessionManager:
         title: str | None = None,
         artist: str | None = None,
         album: str | None = None,
+        cover_path: Path | None = None,
     ) -> MediaSession:
         now = time.time()
         old = self._sessions.get(user_id)
@@ -78,6 +80,7 @@ class SessionManager:
             album=album,
             created_at=now,
             updated_at=now,
+            cover_path=cover_path,
         )
         self._sessions[user_id] = session
         return session
@@ -97,6 +100,7 @@ class SessionManager:
         title: str | None = None,
         artist: str | None = None,
         album: str | None = None,
+        cover_path: Path | None = None,
     ) -> MediaSession | None:
         session = self._sessions.get(user_id)
         if not session:
@@ -113,6 +117,16 @@ class SessionManager:
             session.artist = artist
         if album is not None:
             session.album = album
+        if cover_path is not None:
+            session.cover_path = cover_path
+        session.updated_at = time.time()
+        return session
+
+    def set_cover(self, user_id: int, cover_path: Path | None) -> MediaSession | None:
+        session = self._sessions.get(user_id)
+        if not session:
+            return None
+        session.cover_path = cover_path
         session.updated_at = time.time()
         return session
 

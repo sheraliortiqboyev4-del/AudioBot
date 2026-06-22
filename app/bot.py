@@ -34,6 +34,7 @@ class EditState(StatesGroup):
     waiting_title = State()
     waiting_artist = State()
     waiting_album = State()
+    waiting_cover = State()
     waiting_trim = State()
 
 
@@ -126,6 +127,18 @@ def _set_probe_metadata(session: MediaSession, probe: dict) -> None:
 
 def _display_value(value: str | None) -> str:
     return html_escape(value) if value else "не задано"
+
+
+def _has_cover(session: MediaSession) -> bool:
+    return bool(session.cover_path and session.cover_path.exists())
+
+
+def _cover_label(session: MediaSession) -> str:
+    if not _has_cover(session):
+        return "нет"
+    if MediaProcessor.supports_cover(session.path):
+        return "есть"
+    return "есть, но текущий формат может её не сохранить"
 
 
 def _codec_label(codec: str | None) -> str:
@@ -241,6 +254,7 @@ def _session_card(session: MediaSession, probe: dict, technical: bool = False) -
                 f"Название: <b>{_display_value(session.title)}</b>",
                 f"Исполнитель: <b>{_display_value(session.artist)}</b>",
                 f"Альбом: <b>{_display_value(session.album)}</b>",
+                f"Аватарка: <b>{html_escape(_cover_label(session))}</b>",
             ]
         )
 
@@ -266,6 +280,43 @@ async def _show_session_card(
         return
     _set_probe_metadata(session, probe)
     await message.answer(_session_card(session, probe, technical), reply_markup=operations_keyboard(session))
+
+
+async def _download_telegram_file(bot: Bot, file_id: str, destination: Path) -> Path:
+    telegram_file = await bot.get_file(file_id)
+    await bot.download_file(telegram_file.file_path, destination=destination)
+    return destination
+
+
+async def _load_initial_cover(
+    bot: Bot,
+    processor: MediaProcessor,
+    incoming_thumbnail_file_id: str | None,
+    session: MediaSession,
+) -> Path | None:
+    extracted_cover = session.work_dir / "cover_extracted.jpg"
+    cover_path = await processor.extract_cover(session.path, extracted_cover)
+    if cover_path:
+        return cover_path
+
+    if not incoming_thumbnail_file_id:
+        return None
+
+    raw_cover = session.work_dir / "cover_telegram_raw.jpg"
+    prepared_cover = session.work_dir / "cover_telegram.jpg"
+    try:
+        await _download_telegram_file(bot, incoming_thumbnail_file_id, raw_cover)
+        return await processor.prepare_cover(raw_cover, prepared_cover)
+    except (MediaProcessingError, TelegramAPIError, TelegramNetworkError):
+        logger.exception("Failed to load Telegram thumbnail as cover")
+        return None
+
+
+async def _embed_session_cover(processor: MediaProcessor, session: MediaSession, output_path: Path) -> Path:
+    if not _has_cover(session) or not processor.supports_cover(output_path):
+        return output_path
+    cover_output = output_path.with_name(f"{output_path.stem}_cover{output_path.suffix}")
+    return await processor.embed_cover(output_path, session.cover_path, cover_output)
 
 
 async def _send_result(message: Message, session: MediaSession, config: AppConfig) -> None:
@@ -327,6 +378,7 @@ async def _process_job(
         await message.answer(f"{label}...")
         try:
             output_path = await job(session)
+            output_path = await _embed_session_cover(processor, session, output_path)
         except MediaProcessingError as exc:
             await message.answer(f"Не получилось обработать файл:\n<code>{html_escape(exc)}</code>")
             return
@@ -343,6 +395,7 @@ async def _process_job(
             title=title,
             artist=artist,
             album=album,
+            cover_path=session.cover_path,
         )
         if updated:
             await message.answer("Готово. Текущее состояние файла:")
@@ -480,6 +533,10 @@ def create_router(
             title=incoming.title,
             artist=incoming.artist,
         )
+        cover_path = await _load_initial_cover(bot, processor, incoming.thumbnail_file_id, session)
+        if cover_path:
+            sessions.set_cover(user.id, cover_path)
+
         await message.answer(f"Файл принят: <b>{html_escape(session.file_name)}</b>.")
 
         if session.kind == "video":
@@ -491,6 +548,7 @@ def create_router(
                 try:
                     output = sessions.output_path(session, "audio", ".mp3")
                     output_path = await processor.extract_audio(session.path, output, "mp3")
+                    output_path = await _embed_session_cover(processor, session, output_path)
                 except MediaProcessingError as exc:
                     await message.answer(f"Не получилось извлечь аудио:\n<code>{html_escape(exc)}</code>")
                     return
@@ -505,6 +563,7 @@ def create_router(
                 title=Path(session.file_name).stem,
                 artist=None,
                 album=None,
+                cover_path=session.cover_path,
             )
             if updated:
                 await message.answer("Аудиодорожка готова. Теперь можно работать с ней как с обычным аудио.")
@@ -557,6 +616,14 @@ def create_router(
                 return
             await state.set_state(EditState.waiting_album)
             await callback.message.answer("Напиши название альбома.")
+            return
+
+        if op == "cover":
+            if session.kind != "audio":
+                await callback.message.answer("Аватарку меняю только для аудио.")
+                return
+            await state.set_state(EditState.waiting_cover)
+            await callback.message.answer("Пришли фото, которое нужно поставить как аватарку аудио.")
             return
 
         if op == "trim":
@@ -740,6 +807,69 @@ def create_router(
             artist=session.artist,
             album=new_album,
         )
+
+    @router.message(EditState.waiting_cover, F.photo)
+    async def set_cover(message: Message, state: FSMContext, bot: Bot) -> None:
+        if not await _ensure_message_access(message, access):
+            return
+        session = await _require_session(message, sessions)
+        if not session or not message.from_user:
+            return
+        if session.kind != "audio":
+            await state.clear()
+            await message.answer("Аватарку можно поставить только для аудио.")
+            return
+
+        await state.clear()
+        raw_cover = session.work_dir / f"cover_raw_{message.message_id}.jpg"
+        prepared_cover = session.work_dir / f"cover_{message.message_id}.jpg"
+        photo = message.photo[-1]
+
+        if processor.semaphore.locked():
+            await message.answer("Сервер сейчас занят другой обработкой. Поставил аватарку в очередь.")
+
+        async with processor.semaphore:
+            await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+            await message.answer("Готовлю аватарку...")
+            try:
+                await _download_telegram_file(bot, photo.file_id, raw_cover)
+                await processor.prepare_cover(raw_cover, prepared_cover)
+                sessions.set_cover(message.from_user.id, prepared_cover)
+
+                if processor.supports_cover(session.path):
+                    output = sessions.output_path(session, "cover", session.path.suffix)
+                    output_path = await processor.embed_cover(session.path, prepared_cover, output)
+                    sessions.replace_current(
+                        user_id=message.from_user.id,
+                        path=output_path,
+                        file_name=session.file_name,
+                        kind=session.kind,
+                        mime_type=session.mime_type,
+                        title=session.title,
+                        artist=session.artist,
+                        album=session.album,
+                        cover_path=prepared_cover,
+                    )
+            except (MediaProcessingError, TelegramAPIError, TelegramNetworkError) as exc:
+                await message.answer(f"Не получилось поставить аватарку:\n<code>{html_escape(exc)}</code>")
+                return
+
+        updated = sessions.get(message.from_user.id)
+        if updated and processor.supports_cover(updated.path):
+            await message.answer("Аватарка обновлена.")
+            await _show_session_card(message, updated, processor)
+        elif updated:
+            await message.answer(
+                "Аватарка сохранена. Текущий формат может не хранить обложку, "
+                "но она встроится после конвертации в MP3 или M4A."
+            )
+            await _show_session_card(message, updated, processor)
+
+    @router.message(EditState.waiting_cover)
+    async def set_cover_wrong_message(message: Message) -> None:
+        if not await _ensure_message_access(message, access):
+            return
+        await message.answer("Пришли именно фото для аватарки или нажми /cancel.")
 
     @router.message(EditState.waiting_trim)
     async def trim(message: Message, state: FSMContext) -> None:

@@ -21,6 +21,7 @@ class IncomingMedia:
     kind: str
     title: str | None = None
     artist: str | None = None
+    thumbnail_file_id: str | None = None
 
 
 def html_escape(value: object) -> str:
@@ -76,6 +77,7 @@ def is_supported_document(file_name: str | None, mime_type: str | None) -> str |
 def extract_incoming_media(message: Message) -> IncomingMedia | None:
     if message.audio:
         audio = message.audio
+        thumbnail = getattr(audio, "thumbnail", None)
         ext = extension_for(audio.file_name, audio.mime_type, fallback=".mp3")
         file_name = sanitize_filename(audio.file_name or with_extension(audio.title or "audio", ext))
         return IncomingMedia(
@@ -86,6 +88,7 @@ def extract_incoming_media(message: Message) -> IncomingMedia | None:
             kind="audio",
             title=audio.title,
             artist=audio.performer,
+            thumbnail_file_id=thumbnail.file_id if thumbnail else None,
         )
 
     if message.voice:
@@ -100,6 +103,7 @@ def extract_incoming_media(message: Message) -> IncomingMedia | None:
 
     if message.video:
         video = message.video
+        thumbnail = getattr(video, "thumbnail", None)
         ext = extension_for(video.file_name, video.mime_type, fallback=".mp4")
         return IncomingMedia(
             file_id=video.file_id,
@@ -107,10 +111,12 @@ def extract_incoming_media(message: Message) -> IncomingMedia | None:
             file_size=video.file_size,
             mime_type=video.mime_type,
             kind="video",
+            thumbnail_file_id=thumbnail.file_id if thumbnail else None,
         )
 
     if message.document:
         document = message.document
+        thumbnail = getattr(document, "thumbnail", None)
         kind = is_supported_document(document.file_name, document.mime_type)
         if not kind:
             return None
@@ -121,6 +127,7 @@ def extract_incoming_media(message: Message) -> IncomingMedia | None:
             file_size=document.file_size,
             mime_type=document.mime_type,
             kind=kind,
+            thumbnail_file_id=thumbnail.file_id if thumbnail else None,
         )
 
     return None
@@ -187,4 +194,3 @@ def format_bytes(size: int | None) -> str:
             return f"{value:.1f} {unit}"
         value /= 1024
     return f"{size} B"
-
