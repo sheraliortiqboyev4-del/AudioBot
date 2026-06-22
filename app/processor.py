@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import shutil
+from pathlib import Path
+
+from app.config import AppConfig
+from app.media import ffmpeg_time
+
+logger = logging.getLogger(__name__)
+
+
+class MediaProcessingError(Exception):
+    pass
+
+
+class MediaProcessor:
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.semaphore = asyncio.Semaphore(config.max_concurrent_jobs)
+
+    async def _run(self, args: list[str], timeout: int | None = None) -> tuple[str, str]:
+        logger.info("Running command: %s", " ".join(args))
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=timeout or self.config.ffmpeg_timeout_seconds,
+            )
+        except asyncio.TimeoutError as exc:
+            process.kill()
+            await process.wait()
+            raise MediaProcessingError("Обработка заняла слишком много времени и была остановлена.") from exc
+
+        stdout_text = stdout.decode("utf-8", errors="replace")
+        stderr_text = stderr.decode("utf-8", errors="replace")
+        if process.returncode != 0:
+            tail = "\n".join(stderr_text.splitlines()[-8:])
+            logger.warning("Media command failed: %s", tail)
+            raise MediaProcessingError(tail or "ffmpeg вернул ошибку.")
+        return stdout_text, stderr_text
+
+    @staticmethod
+    def _ensure_output(path: Path) -> None:
+        if not path.exists() or path.stat().st_size == 0:
+            raise MediaProcessingError("ffmpeg не создал выходной файл.")
+
+    async def copy_with_name(self, source: Path, output: Path) -> Path:
+        await asyncio.to_thread(shutil.copy2, source, output)
+        self._ensure_output(output)
+        return output
+
+    async def write_metadata(
+        self,
+        source: Path,
+        output: Path,
+        title: str | None = None,
+        artist: str | None = None,
+        album: str | None = None,
+    ) -> Path:
+        args = ["ffmpeg", "-hide_banner", "-y", "-i", str(source), "-map", "0", "-c", "copy", "-id3v2_version", "3"]
+        if title is not None:
+            args.extend(["-metadata", f"title={title}"])
+        if artist is not None:
+            args.extend(["-metadata", f"artist={artist}"])
+        if album is not None:
+            args.extend(["-metadata", f"album={album}"])
+        args.append(str(output))
+        await self._run(args)
+        self._ensure_output(output)
+        return output
+
+    async def trim(self, source: Path, output: Path, start: float, end: float) -> Path:
+        duration = max(end - start, 0.001)
+        args = [
+            "ffmpeg",
+            "-hide_banner",
+            "-y",
+            "-ss",
+            ffmpeg_time(start),
+            "-i",
+            str(source),
+            "-t",
+            ffmpeg_time(duration),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+            str(output),
+        ]
+        try:
+            await self._run(args)
+            self._ensure_output(output)
+            return output
+        except MediaProcessingError:
+            fallback = output.with_suffix(".mp3")
+            args = [
+                "ffmpeg",
+                "-hide_banner",
+                "-y",
+                "-ss",
+                ffmpeg_time(start),
+                "-i",
+                str(source),
+                "-t",
+                ffmpeg_time(duration),
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                self.config.audio_bitrate,
+                str(fallback),
+            ]
+            await self._run(args)
+            self._ensure_output(fallback)
+            return fallback
+
+    async def convert_to_mp3(self, source: Path, output: Path) -> Path:
+        args = [
+            "ffmpeg",
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(source),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-map_metadata",
+            "0",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            self.config.audio_bitrate,
+            str(output),
+        ]
+        await self._run(args)
+        self._ensure_output(output)
+        return output
+
+    async def extract_audio_mp3(self, source: Path, output: Path) -> Path:
+        return await self.convert_to_mp3(source, output)
+
+    async def probe(self, source: Path) -> dict:
+        stdout, _ = await self._run(
+            [
+                "ffprobe",
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(source),
+            ],
+            timeout=60,
+        )
+        try:
+            return json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            raise MediaProcessingError("ffprobe вернул некорректный JSON.") from exc

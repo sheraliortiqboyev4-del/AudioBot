@@ -1,0 +1,13 @@
+services:
+  audio-tools-bot:
+    build: .
+    container_name: audio-tools-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+    mem_limit: 768m
+    cpus: 0.75
+    stop_grace_period: 30s
+
