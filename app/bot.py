@@ -481,6 +481,36 @@ def create_router(
             artist=incoming.artist,
         )
         await message.answer(f"Файл принят: <b>{html_escape(session.file_name)}</b>.")
+
+        if session.kind == "video":
+            if processor.semaphore.locked():
+                await message.answer("Сервер сейчас занят другой обработкой. Поставил извлечение аудио в очередь.")
+            async with processor.semaphore:
+                await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+                await message.answer("Это видео. Сразу извлекаю аудиодорожку в MP3...")
+                try:
+                    output = sessions.output_path(session, "audio", ".mp3")
+                    output_path = await processor.extract_audio(session.path, output, "mp3")
+                except MediaProcessingError as exc:
+                    await message.answer(f"Не получилось извлечь аудио:\n<code>{html_escape(exc)}</code>")
+                    return
+
+            output_name = with_extension(sanitize_stem(session.file_name), ".mp3")
+            updated = sessions.replace_current(
+                user_id=user.id,
+                path=output_path,
+                file_name=output_name,
+                kind="audio",
+                mime_type=None,
+                title=Path(session.file_name).stem,
+                artist=None,
+                album=None,
+            )
+            if updated:
+                await message.answer("Аудиодорожка готова. Теперь можно работать с ней как с обычным аудио.")
+                await _show_session_card(message, updated, processor)
+            return
+
         await _show_session_card(message, session, processor)
 
     @router.callback_query(F.data.startswith("op:"))

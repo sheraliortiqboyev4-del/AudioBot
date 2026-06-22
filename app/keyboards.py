@@ -13,11 +13,11 @@ def operations_keyboard(session: MediaSession) -> InlineKeyboardMarkup:
     if session.kind == "audio":
         rows.extend(
             [
-                [InlineKeyboardButton(text="Название трека", callback_data="op:title")],
                 [
+                    InlineKeyboardButton(text="Название трека", callback_data="op:title"),
                     InlineKeyboardButton(text="Исполнитель", callback_data="op:artist"),
-                    InlineKeyboardButton(text="Альбом", callback_data="op:album"),
                 ],
+                [InlineKeyboardButton(text="Альбом", callback_data="op:album")],
             ]
         )
 
