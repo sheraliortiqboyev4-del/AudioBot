@@ -131,6 +131,59 @@ sudo docker compose up -d
 sudo docker compose up -d --build
 ```
 
+## Запуск через PM2 без Docker
+
+Этот вариант запускает Python-процесс напрямую через PM2; одновременно запускать его и Docker-контейнер с тем же токеном нельзя. На Ubuntu/Debian установи системные зависимости:
+
+```bash
+sudo apt update
+sudo apt install -y git ffmpeg python3 python3-venv python3-pip
+pm2 -v
+```
+
+Если репозиторий ещё не клонирован:
+
+```bash
+git clone https://github.com/sheraliortiqboyev4-del/AudioBot.git ~/AudioBot
+```
+
+Затем подготовь окружение:
+
+```bash
+cd ~/AudioBot
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+В `.env` укажи настоящий `BOT_TOKEN`, `ACCESS_MODE=invite` и уникальный `INVITE_CODE`. Не добавляй `.env` в Git. Запусти процесс:
+
+```bash
+pm2 start ecosystem.config.cjs
+pm2 status
+pm2 logs audio-tools-bot --lines 100
+pm2 startup
+```
+
+Выполни команду `sudo ...`, которую напечатает `pm2 startup`, затем сохрани список процессов для восстановления после перезагрузки:
+
+```bash
+pm2 save
+```
+
+Для обновления:
+
+```bash
+cd ~/AudioBot
+git pull --ff-only
+.venv/bin/python -m pip install -r requirements.txt
+pm2 restart audio-tools-bot --update-env
+pm2 logs audio-tools-bot --lines 100
+```
+
 ## Как пользоваться
 
 1. Открой пригласительную ссылку:
