@@ -102,9 +102,9 @@ cd AudioBot
 cp .env.example .env
 chmod 600 .env
 nano .env
-docker compose up -d --build
-docker compose ps
-docker compose logs -f --tail=100 audio-tools-bot
+sudo docker compose up -d --build
+sudo docker compose ps
+sudo docker compose logs -f --tail=100 audio-tools-bot
 ```
 
 В `.env` укажи настоящий `BOT_TOKEN`, `ACCESS_MODE=invite` и уникальный `INVITE_CODE`; секреты не добавляй в Git. FFmpeg устанавливается внутри Docker-образа, отдельно на хосте он не нужен. Бот использует long polling и не открывает входящие порты. Не запускай одновременно два экземпляра с одним токеном.
@@ -114,21 +114,21 @@ docker compose logs -f --tail=100 audio-tools-bot
 ```bash
 cd AudioBot
 git pull --ff-only
-docker compose up -d --build
-docker compose ps
-docker compose logs -f --tail=100 audio-tools-bot
+sudo docker compose up -d --build
+sudo docker compose ps
+sudo docker compose logs -f --tail=100 audio-tools-bot
 ```
 
 Если менялся только `.env`, достаточно:
 
 ```bash
-docker compose up -d
+sudo docker compose up -d
 ```
 
 Если менялся код или зависимости, используй пересборку:
 
 ```bash
-docker compose up -d --build
+sudo docker compose up -d --build
 ```
 
 ## Как пользоваться
