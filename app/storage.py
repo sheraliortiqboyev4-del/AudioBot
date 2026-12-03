@@ -29,6 +29,9 @@ class MediaSession:
     created_at: float
     updated_at: float
     cover_path: Path | None = None
+    background_source_path: Path | None = None
+    background_music_path: Path | None = None
+    background_volume_percent: int = 20
 
     @property
     def size(self) -> int:
@@ -101,6 +104,9 @@ class SessionManager:
         artist: str | None = None,
         album: str | None = None,
         cover_path: Path | None = None,
+        background_source_path: Path | None = None,
+        background_music_path: Path | None = None,
+        background_volume_percent: int | None = None,
     ) -> MediaSession | None:
         session = self._sessions.get(user_id)
         if not session:
@@ -119,6 +125,9 @@ class SessionManager:
             session.album = album
         if cover_path is not None:
             session.cover_path = cover_path
+        session.background_source_path = background_source_path
+        session.background_music_path = background_music_path
+        session.background_volume_percent = background_volume_percent if background_volume_percent is not None else 20
         session.updated_at = time.time()
         return session
 

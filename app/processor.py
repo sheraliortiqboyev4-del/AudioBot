@@ -246,6 +246,137 @@ class MediaProcessor:
     async def extract_audio(self, source: Path, output: Path, target_format: str) -> Path:
         return await self.convert_audio(source, output, target_format)
 
+    async def _concatenate_audio(
+        self,
+        sources: list[Path],
+        output: Path,
+        metadata_index: int = 0,
+    ) -> Path:
+        if len(sources) < 2:
+            raise MediaProcessingError("Для объединения нужно как минимум два аудиофайла.")
+        if not 0 <= metadata_index < len(sources):
+            raise MediaProcessingError("Некорректный источник метаданных.")
+
+        args = ["ffmpeg", "-hide_banner", "-y"]
+        filters: list[str] = []
+        labels: list[str] = []
+        for index, source in enumerate(sources):
+            args.extend(["-i", str(source)])
+            label = f"a{index}"
+            filters.append(
+                f"[{index}:a:0]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[{label}]"
+            )
+            labels.append(f"[{label}]")
+
+        filters.append(f"{''.join(labels)}concat=n={len(sources)}:v=0:a=1[outa]")
+        args.extend(
+            [
+                "-filter_complex",
+                ";".join(filters),
+                "-map",
+                "[outa]",
+                "-map_metadata",
+                str(metadata_index),
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                self.config.audio_bitrate,
+                str(output),
+            ]
+        )
+        await self._run(args)
+        self._ensure_output(output)
+        return output
+
+    async def merge_audio(self, sources: list[Path], output: Path) -> Path:
+        return await self._concatenate_audio(sources, output)
+
+    async def add_voice_tag(self, source: Path, tag: Path, output: Path) -> Path:
+        return await self._concatenate_audio([tag, source], output, metadata_index=1)
+
+    async def add_silence(self, source: Path, output: Path, duration_seconds: int) -> Path:
+        if duration_seconds not in {2, 3}:
+            raise MediaProcessingError("Длительность должна быть 2 или 3 секунды.")
+
+        silence = (
+            f"anullsrc=r=44100:cl=stereo:d={duration_seconds},"
+            "aformat=sample_fmts=fltp:channel_layouts=stereo"
+        )
+        args = [
+            "ffmpeg",
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(source),
+            "-filter_complex",
+            (
+                f"{silence}[start];"
+                "[0:a:0]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[audio];"
+                f"{silence}[end];"
+                "[start][audio][end]concat=n=3:v=0:a=1[outa]"
+            ),
+            "-map",
+            "[outa]",
+            "-map_metadata",
+            "0",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            self.config.audio_bitrate,
+            str(output),
+        ]
+        await self._run(args)
+        self._ensure_output(output)
+        return output
+
+    async def mix_background(
+        self,
+        source: Path,
+        background: Path,
+        output: Path,
+        volume_percent: int,
+        title: str | None = None,
+        artist: str | None = None,
+        album: str | None = None,
+    ) -> Path:
+        if not 0 <= volume_percent <= 100:
+            raise MediaProcessingError("Громкость фоновой музыки должна быть от 0 до 100%.")
+
+        args = [
+            "ffmpeg",
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(source),
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(background),
+            "-filter_complex",
+            (
+                "[0:a:0]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[main];"
+                f"[1:a:0]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={volume_percent / 100:.2f}[bg];"
+                "[main][bg]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+                "alimiter=limit=0.98[outa]"
+            ),
+            "-map",
+            "[outa]",
+            "-map_metadata",
+            "0",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            self.config.audio_bitrate,
+        ]
+        for key, value in (("title", title), ("artist", artist), ("album", album)):
+            if value is not None:
+                args.extend(["-metadata", f"{key}={value}"])
+        args.append(str(output))
+        await self._run(args)
+        self._ensure_output(output)
+        return output
+
     async def probe(self, source: Path) -> dict:
         stdout, _ = await self._run(
             [
